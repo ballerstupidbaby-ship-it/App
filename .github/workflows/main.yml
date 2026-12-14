@@ -15,22 +15,27 @@ jobs:
         with: { gradle-version: 8.7 }
       - name: Write project files
         run: |
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'END_OF_FILE_0'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          END_OF_FILE_0
           mkdir -p $(dirname settings.gradle.kts)
-          cat > settings.gradle.kts <<'END_OF_FILE_0'
+          cat > settings.gradle.kts <<'END_OF_FILE_1'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           rootProject.name = "DailyVideo"
           include(":app")
-          END_OF_FILE_0
+          END_OF_FILE_1
           mkdir -p $(dirname build.gradle.kts)
-          cat > build.gradle.kts <<'END_OF_FILE_1'
+          cat > build.gradle.kts <<'END_OF_FILE_2'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          END_OF_FILE_1
+          END_OF_FILE_2
           mkdir -p $(dirname app/build.gradle.kts)
-          cat > app/build.gradle.kts <<'END_OF_FILE_2'
+          cat > app/build.gradle.kts <<'END_OF_FILE_3'
           plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
           android {
               namespace = "com.example.dailyvideo"
@@ -43,9 +48,9 @@ jobs:
               implementation("androidx.work:work-runtime-ktx:2.9.1")
               implementation("com.squareup.okhttp3:okhttp:4.12.0")
           }
-          END_OF_FILE_2
+          END_OF_FILE_3
           mkdir -p $(dirname app/src/main/AndroidManifest.xml)
-          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE_3'
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE_4'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET"/>
               <application android:label="Daily Video" android:theme="@android:style/Theme.Material.Light">
@@ -63,9 +68,9 @@ jobs:
                   </activity>
               </application>
           </manifest>
-          END_OF_FILE_3
+          END_OF_FILE_4
           mkdir -p $(dirname app/src/main/java/com/example/dailyvideo/Store.kt)
-          cat > app/src/main/java/com/example/dailyvideo/Store.kt <<'END_OF_FILE_4'
+          cat > app/src/main/java/com/example/dailyvideo/Store.kt <<'END_OF_FILE_5'
           package com.example.dailyvideo
           import android.content.Context
           object Store {
@@ -77,9 +82,9 @@ jobs:
                   put(c, "log", ("$t  $m\n" + get(c, "log")).take(4000))
               }
           }
-          END_OF_FILE_4
+          END_OF_FILE_5
           mkdir -p $(dirname app/src/main/java/com/example/dailyvideo/TikTok.kt)
-          cat > app/src/main/java/com/example/dailyvideo/TikTok.kt <<'END_OF_FILE_5'
+          cat > app/src/main/java/com/example/dailyvideo/TikTok.kt <<'END_OF_FILE_6'
           package com.example.dailyvideo
           import android.content.Context
           import android.net.Uri
@@ -151,9 +156,9 @@ jobs:
                   http.newCall(put).execute().use { if (!it.isSuccessful) error("Upload failed: ${it.code}") }
               }
           }
-          END_OF_FILE_5
+          END_OF_FILE_6
           mkdir -p $(dirname app/src/main/java/com/example/dailyvideo/DailyWorker.kt)
-          cat > app/src/main/java/com/example/dailyvideo/DailyWorker.kt <<'END_OF_FILE_6'
+          cat > app/src/main/java/com/example/dailyvideo/DailyWorker.kt <<'END_OF_FILE_7'
           package com.example.dailyvideo
           import android.content.Context
           import androidx.work.CoroutineWorker
@@ -185,16 +190,16 @@ jobs:
 
                       // 2. Poll until finished (max ~20 min).
                       var url: String? = null
-                      repeat(120) {
+                      var tries = 0
+                      while (url == null && tries < 120) {
+                          tries++
                           delay(10_000)
                           val r = Request.Builder().url("https://api.lumalabs.ai/dream-machine/v1/generations/$id")
                               .header("Authorization", auth).build()
                           val j = JSONObject(TikTok.http.newCall(r).execute().body!!.string())
-                          when (j.optString("state")) {
-                              "completed" -> { url = j.getJSONObject("assets").getString("video"); return@repeat }
-                              "failed" -> error("Generation failed: ${j.optString("failure_reason")}")
-                          }
-                          if (url != null) return@repeat
+                          val state = j.optString("state")
+                          if (state == "completed") url = j.getJSONObject("assets").getString("video")
+                          else if (state == "failed") error("Generation failed: ${j.optString("failure_reason")}")
                       }
                       if (url == null) error("Generation timed out")
 
@@ -214,9 +219,9 @@ jobs:
                   }
               }
           }
-          END_OF_FILE_6
+          END_OF_FILE_7
           mkdir -p $(dirname app/src/main/java/com/example/dailyvideo/MainActivity.kt)
-          cat > app/src/main/java/com/example/dailyvideo/MainActivity.kt <<'END_OF_FILE_7'
+          cat > app/src/main/java/com/example/dailyvideo/MainActivity.kt <<'END_OF_FILE_8'
           package com.example.dailyvideo
           import android.content.Intent
           import android.net.Uri
@@ -279,7 +284,7 @@ jobs:
                   }.start()
               }
           }
-          END_OF_FILE_7
-      - run: gradle assembleDebug --no-daemon
+          END_OF_FILE_8
+      - run: gradle assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with: { name: DailyVideo-apk, path: app/build/outputs/apk/debug/app-debug.apk }
