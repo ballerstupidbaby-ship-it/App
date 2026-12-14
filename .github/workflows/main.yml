@@ -1,0 +1,284 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Write project files
+        run: |
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'END_OF_FILE_0'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "DailyVideo"
+          include(":app")
+          END_OF_FILE_0
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'END_OF_FILE_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          END_OF_FILE_1
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'END_OF_FILE_2'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.dailyvideo"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.example.dailyvideo"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.work:work-runtime-ktx:2.9.1")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+          }
+          END_OF_FILE_2
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE_3'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="Daily Video" android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW"/>
+                          <category android:name="android.intent.category.DEFAULT"/>
+                          <category android:name="android.intent.category.BROWSABLE"/>
+                          <data android:scheme="dailyvideo" android:host="auth"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END_OF_FILE_3
+          mkdir -p $(dirname app/src/main/java/com/example/dailyvideo/Store.kt)
+          cat > app/src/main/java/com/example/dailyvideo/Store.kt <<'END_OF_FILE_4'
+          package com.example.dailyvideo
+          import android.content.Context
+          object Store {
+              fun p(c: Context) = c.getSharedPreferences("s", Context.MODE_PRIVATE)
+              fun get(c: Context, k: String) = p(c).getString(k, "") ?: ""
+              fun put(c: Context, k: String, v: String) = p(c).edit().putString(k, v).apply()
+              fun log(c: Context, m: String) {
+                  val t = java.text.SimpleDateFormat("MM-dd HH:mm").format(java.util.Date())
+                  put(c, "log", ("$t  $m\n" + get(c, "log")).take(4000))
+              }
+          }
+          END_OF_FILE_4
+          mkdir -p $(dirname app/src/main/java/com/example/dailyvideo/TikTok.kt)
+          cat > app/src/main/java/com/example/dailyvideo/TikTok.kt <<'END_OF_FILE_5'
+          package com.example.dailyvideo
+          import android.content.Context
+          import android.net.Uri
+          import android.util.Base64
+          import okhttp3.*
+          import okhttp3.RequestBody.Companion.asRequestBody
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONObject
+          import java.io.File
+          import java.security.MessageDigest
+          import java.security.SecureRandom
+
+          object TikTok {
+              const val REDIRECT = "dailyvideo://auth"
+              val http: OkHttpClient = OkHttpClient.Builder()
+                  .readTimeout(java.time.Duration.ofMinutes(5)).writeTimeout(java.time.Duration.ofMinutes(5)).build()
+
+              /** Returns the URL to open in the browser to log in. */
+              fun authUrl(c: Context): String {
+                  val b = ByteArray(48).also { SecureRandom().nextBytes(it) }
+                  val verifier = Base64.encodeToString(b, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+                  Store.put(c, "verifier", verifier)
+                  val challenge = Base64.encodeToString(
+                      MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()),
+                      Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+                  return Uri.parse("https://www.tiktok.com/v2/auth/authorize/").buildUpon()
+                      .appendQueryParameter("client_key", Store.get(c, "ck"))
+                      .appendQueryParameter("scope", "video.publish")
+                      .appendQueryParameter("response_type", "code")
+                      .appendQueryParameter("redirect_uri", REDIRECT)
+                      .appendQueryParameter("state", "x")
+                      .appendQueryParameter("code_challenge", challenge)
+                      .appendQueryParameter("code_challenge_method", "S256").build().toString()
+              }
+
+              private fun token(c: Context, form: FormBody.Builder) {
+                  val req = Request.Builder().url("https://open.tiktokapis.com/v2/oauth/token/")
+                      .post(form.add("client_key", Store.get(c, "ck")).add("client_secret", Store.get(c, "cs")).build()).build()
+                  val j = JSONObject(http.newCall(req).execute().body!!.string())
+                  if (!j.has("access_token")) error("TikTok auth failed: $j")
+                  Store.put(c, "access", j.getString("access_token"))
+                  Store.put(c, "refresh", j.getString("refresh_token"))
+              }
+              fun exchange(c: Context, code: String) = token(c, FormBody.Builder()
+                  .add("code", code).add("grant_type", "authorization_code")
+                  .add("redirect_uri", REDIRECT).add("code_verifier", Store.get(c, "verifier")))
+              fun refresh(c: Context) = token(c, FormBody.Builder()
+                  .add("grant_type", "refresh_token").add("refresh_token", Store.get(c, "refresh")))
+
+              /** Uploads the video as a single chunk (files under 64 MB). */
+              fun post(c: Context, file: File, title: String) {
+                  val size = file.length()
+                  val body = JSONObject()
+                      .put("post_info", JSONObject().put("title", title.take(150))
+                          // Unaudited TikTok apps can only post as SELF_ONLY. Change to PUBLIC_TO_everyone after audit.
+                          .put("privacy_level", "SELF_ONLY"))
+                      .put("source_info", JSONObject().put("source", "FILE_UPLOAD")
+                          .put("video_size", size).put("chunk_size", size).put("total_chunk_count", 1))
+                  val init = Request.Builder().url("https://open.tiktokapis.com/v2/post/publish/video/init/")
+                      .header("Authorization", "Bearer ${Store.get(c, "access")}")
+                      .post(body.toString().toRequestBody("application/json; charset=UTF-8".toMediaType())).build()
+                  val j = JSONObject(http.newCall(init).execute().body!!.string())
+                  val upload = j.optJSONObject("data")?.optString("upload_url").orEmpty()
+                  if (upload.isEmpty()) error("TikTok init failed: $j")
+                  val put = Request.Builder().url(upload)
+                      .header("Content-Range", "bytes 0-${size - 1}/$size")
+                      .put(file.asRequestBody("video/mp4".toMediaType())).build()
+                  http.newCall(put).execute().use { if (!it.isSuccessful) error("Upload failed: ${it.code}") }
+              }
+          }
+          END_OF_FILE_5
+          mkdir -p $(dirname app/src/main/java/com/example/dailyvideo/DailyWorker.kt)
+          cat > app/src/main/java/com/example/dailyvideo/DailyWorker.kt <<'END_OF_FILE_6'
+          package com.example.dailyvideo
+          import android.content.Context
+          import androidx.work.CoroutineWorker
+          import androidx.work.WorkerParameters
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.withContext
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONObject
+          import java.io.File
+
+          class DailyWorker(private val ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+              override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+                  try {
+                      val prompt = Store.get(ctx, "prompt")
+                      val key = Store.get(ctx, "luma")
+                      val auth = "Bearer $key"
+                      TikTok.refresh(ctx)
+
+                      // 1. Start generation. Same prompt each day, but each run yields a different video.
+                      val create = Request.Builder().url("https://api.lumalabs.ai/dream-machine/v1/generations")
+                          .header("Authorization", auth)
+                          .post(JSONObject().put("prompt", prompt).put("model", "ray-2")
+                              .put("aspect_ratio", "9:16").toString()
+                              .toRequestBody("application/json".toMediaType())).build()
+                      val id = JSONObject(TikTok.http.newCall(create).execute().body!!.string()).getString("id")
+
+                      // 2. Poll until finished (max ~20 min).
+                      var url: String? = null
+                      repeat(120) {
+                          delay(10_000)
+                          val r = Request.Builder().url("https://api.lumalabs.ai/dream-machine/v1/generations/$id")
+                              .header("Authorization", auth).build()
+                          val j = JSONObject(TikTok.http.newCall(r).execute().body!!.string())
+                          when (j.optString("state")) {
+                              "completed" -> { url = j.getJSONObject("assets").getString("video"); return@repeat }
+                              "failed" -> error("Generation failed: ${j.optString("failure_reason")}")
+                          }
+                          if (url != null) return@repeat
+                      }
+                      if (url == null) error("Generation timed out")
+
+                      // 3. Download.
+                      val file = File(ctx.cacheDir, "daily.mp4")
+                      TikTok.http.newCall(Request.Builder().url(url!!).build()).execute().use { resp ->
+                          file.outputStream().use { resp.body!!.byteStream().copyTo(it) }
+                      }
+
+                      // 4. Post.
+                      TikTok.post(ctx, file, prompt)
+                      Store.log(ctx, "Posted OK")
+                      Result.success()
+                  } catch (e: Exception) {
+                      Store.log(ctx, "Error: ${e.message}")
+                      if (runAttemptCount < 2) Result.retry() else Result.failure()
+                  }
+              }
+          }
+          END_OF_FILE_6
+          mkdir -p $(dirname app/src/main/java/com/example/dailyvideo/MainActivity.kt)
+          cat > app/src/main/java/com/example/dailyvideo/MainActivity.kt <<'END_OF_FILE_7'
+          package com.example.dailyvideo
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.*
+
+          import androidx.work.*
+          import java.util.concurrent.TimeUnit
+
+          class MainActivity : android.app.Activity() {
+              private lateinit var logView: TextView
+              private val fields = mutableMapOf<String, EditText>()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 32, 32, 32) }
+                  fun field(key: String, hint: String, secret: Boolean = false, multi: Boolean = false) {
+                      val e = EditText(this).apply {
+                          this.hint = hint; setText(Store.get(this@MainActivity, key))
+                          if (secret) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                          if (multi) { minLines = 3; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE }
+                      }
+                      fields[key] = e; root.addView(e)
+                  }
+                  fun button(t: String, f: () -> Unit) = root.addView(Button(this).apply { text = t; setOnClickListener { save(); f() } })
+
+                  field("prompt", "Video prompt", multi = true)
+                  field("luma", "Luma API key", secret = true)
+                  field("ck", "TikTok client key")
+                  field("cs", "TikTok client secret", secret = true)
+                  button("Log in to TikTok") { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TikTok.authUrl(this)))) }
+                  button("Start daily posting") {
+                      val req = PeriodicWorkRequestBuilder<DailyWorker>(24, TimeUnit.HOURS)
+                          .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build()
+                      WorkManager.getInstance(this).enqueueUniquePeriodicWork("daily", ExistingPeriodicWorkPolicy.UPDATE, req)
+                      Store.log(this, "Daily posting scheduled"); refresh()
+                  }
+                  button("Stop daily posting") { WorkManager.getInstance(this).cancelUniqueWork("daily"); Store.log(this, "Stopped"); refresh() }
+                  button("Run once now") {
+                      WorkManager.getInstance(this).enqueue(OneTimeWorkRequestBuilder<DailyWorker>().build())
+                      Store.log(this, "Manual run queued"); refresh()
+                  }
+                  logView = TextView(this); root.addView(logView)
+                  setContentView(ScrollView(this).apply { addView(root) })
+                  handle(intent); refresh()
+              }
+
+              private fun save() = fields.forEach { (k, e) -> Store.put(this, k, e.text.toString().trim()) }
+              private fun refresh() { logView.text = Store.get(this, "log") }
+              override fun onResume() { super.onResume(); refresh() }
+              override fun onNewIntent(i: Intent) { super.onNewIntent(i); handle(i) }
+
+              private fun handle(i: Intent?) {
+                  val code = i?.data?.takeIf { it.scheme == "dailyvideo" }?.getQueryParameter("code") ?: return
+                  Thread {
+                      try { TikTok.exchange(this, code); Store.log(this, "TikTok connected") }
+                      catch (e: Exception) { Store.log(this, "Login error: ${e.message}") }
+                      runOnUiThread { refresh() }
+                  }.start()
+              }
+          }
+          END_OF_FILE_7
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: DailyVideo-apk, path: app/build/outputs/apk/debug/app-debug.apk }
